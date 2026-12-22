@@ -1,0 +1,838 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\Ventas;
+
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+
+class VentaService
+{
+    /**
+     * Consulta las deudas en PostgreSQL asociando sias_serv_venta con sias_gral_cliente.
+     */
+    public function obtenerDeudaCliente(string $tipo, string $criterio): array
+    {
+        $sql = "
+          SELECT *,
+                ROUND(
+                    (
+                        COALESCE((
+                            SELECT SUM(venta_total_parcial)
+                            FROM vw_sias_serv_venta_detalle
+                            WHERE id_venta = v.id_venta AND et IS DISTINCT FROM 'X'
+                        ), 0)
+                        -
+                        COALESCE((
+                            SELECT SUM(total_recibido)
+                            FROM vw_sias_serv_forma_pago
+                            WHERE id_venta = v.id_venta AND et IS DISTINCT FROM 'X'
+                        ), 0)
+                    )::numeric,
+                    2
+                ) AS saldo_venta_pagar,
+                COALESCE((
+                    SELECT venta_qr_alias
+                    FROM sias_serv_venta_qr
+                    WHERE id_venta = v.id_venta
+                    ORDER BY id_venta_qr DESC
+                    LIMIT 1
+                ), '') AS venta_qr_alias
+            FROM vw_sias_serv_venta v
+            WHERE et IN ('R', 'P')
+        ";
+
+        switch ($tipo) {
+            case 'ci':
+                $sql .= " AND (cliente_numero_identificacion = :criterio OR cliente_nit = :criterio)";
+                $params = ['criterio' => $criterio];
+                break;
+
+            case 'codigo':
+                $sql .= " AND cliente_codigo = :criterio";
+                $params = ['criterio' => $criterio];
+                break;
+
+            case 'apellido':
+                $criterioSeguro = addcslashes($criterio, '%_\\');
+                $sql .= " AND (cliente_primer_apellido ILIKE :criterio OR cliente_segundo_apellido ILIKE :criterio)";
+                $params = ['criterio' => "%{$criterioSeguro}%"];
+                break;
+
+            default:
+                return [];
+        }
+
+        $sql .= " ORDER BY id_venta DESC LIMIT 15";
+
+        $resultados = DB::connection('pgsql')->select($sql, $params);
+
+        return array_map(fn($item) => (array) $item, $resultados);
+    }
+    public function obtenerDeudaClienteEspecifico(string $tipo, string $criterio): array
+    {
+        $sql = "
+          SELECT *,
+                ROUND(
+                    (
+                        COALESCE((
+                            SELECT SUM(venta_total_parcial)
+                            FROM vw_sias_serv_venta_detalle
+                            WHERE id_venta = v.id_venta AND et IS DISTINCT FROM 'X'
+                        ), 0)
+                        -
+                        COALESCE((
+                            SELECT SUM(total_recibido)
+                            FROM vw_sias_serv_forma_pago
+                            WHERE id_venta = v.id_venta AND et IS DISTINCT FROM 'X'
+                        ), 0)
+                    )::numeric,
+                    2
+                ) AS saldo_venta_pagar,
+                COALESCE((
+                    SELECT venta_qr_alias
+                    FROM sias_serv_venta_qr
+                    WHERE id_venta = v.id_venta
+                    ORDER BY id_venta_qr DESC
+                    LIMIT 1
+                ), '') AS venta_qr_alias
+            FROM vw_sias_serv_venta v
+            WHERE et IN ('R', 'P')
+        ";
+
+        switch ($tipo) {
+            case 'ci':
+                $sql .= " AND (cliente_numero_identificacion = :criterio OR cliente_nit = :criterio)";
+                $params = ['criterio' => $criterio];
+                break;
+
+            case 'codigo':
+                $sql .= " AND cliente_codigo = :criterio";
+                $params = ['criterio' => $criterio];
+                break;
+
+            case 'apellido':
+                $criterioSeguro = addcslashes($criterio, '%_\\');
+                $sql .= " AND (cliente_primer_apellido ILIKE :criterio OR cliente_segundo_apellido ILIKE :criterio)";
+                $params = ['criterio' => "%{$criterioSeguro}%"];
+                break;
+
+            default:
+                return [];
+        }
+
+        $sql .= " ORDER BY id_venta DESC LIMIT 15";
+
+        $resultados = DB::connection('pgsql')->select($sql, $params);
+
+        return array_map(fn($item) => (array) $item, $resultados);
+    }
+
+    /**
+     * Consulta el último estado registrado de un QR en el ERP.
+     */
+    public function verificarEstadoQr(array $data): ?array
+    {
+        $qrId = $data['qrId'] ?? null;
+
+        if ($qrId === null || trim((string) $qrId) === '') {
+            return null;
+        }
+
+        /*  $sql = "
+              SELECT *
+              FROM sias_serv_venta_qr
+              WHERE venta_qr_codigo_qr = :busqueda
+                 OR venta_qr_alias = :busqueda
+                 OR venta_qr_id_venta::text = :busqueda
+              ORDER BY id_venta_qr DESC
+              LIMIT 1
+          ";*/
+        $sql = "
+            SELECT *
+            FROM sias_serv_venta_qr
+            WHERE venta_qr_codigo_qr = :busqueda
+            ORDER BY id_venta_qr DESC
+            LIMIT 1
+        ";
+
+        $resultado = DB::connection('pgsql')->selectOne($sql, [
+            'busqueda' => trim((string) $qrId),
+        ]);
+
+        return $resultado ? (array) $resultado : null;
+    }
+
+    /**
+     * Genera un QR de cobro en el banco BMSC validando previamente el saldo pendiente.
+     */
+    public function generarQrVenta(array $datos_venta): array
+    {
+        $id_usuario = (int) ($datos_venta['id_usuario'] ?? 1);
+        $montoGenerarQR = round((float) ($datos_venta['monto'] ?? 0), 2);
+        $id_venta = (int) ($datos_venta['id_venta'] ?? 0);
+
+        if ($montoGenerarQR <= 0 || $id_venta <= 0) {
+            return [
+                'success' => false,
+                'http_code' => 400,
+                'msg' => 'Datos de cobro inválidos: el ID de venta y el monto deben ser mayores a 0.',
+                'data' => null,
+            ];
+        }
+
+        // 1. Verificar saldo real en PostgreSQL antes de emitir el QR al banco
+        $saldoInfo = $this->ServSaldoPagoVenta(['id_venta' => $id_venta]);
+
+        if (!isset($saldoInfo['saldo_venta_pagar'])) {
+            return [
+                'success' => false,
+                'http_code' => 404,
+                'msg' => 'No se encontró saldo pendiente para la venta especificada.',
+                'data' => null,
+            ];
+        }
+
+        $saldoPendiente = round((float) $saldoInfo['saldo_venta_pagar'], 2);
+
+        if ($saldoPendiente <= 0) {
+            return [
+                'success' => false,
+                'http_code' => 422,
+                'msg' => 'Esta venta no tiene saldo pendiente por pagar.',
+                'data' => null,
+            ];
+        }
+
+        if ($montoGenerarQR > $saldoPendiente) {
+            return [
+                'success' => false,
+                'http_code' => 422,
+                'msg' => "El monto ({$montoGenerarQR}) supera el saldo pendiente ({$saldoPendiente}).",
+                'data' => null,
+            ];
+        }
+
+        // 2. Preparar petición al banco BMSC
+        $url = config('services.bmsc.url');
+        $user = config('services.bmsc.user');
+        $password = config('services.bmsc.password');
+        $callback = config('services.bmsc.callback', 'https://rest.cba.com.bo/public/api/cba/qr/bmsc/confirmarPago');
+
+        if (empty($url) || empty($user) || empty($password)) {
+            return [
+                'success' => false,
+                'http_code' => 500,
+                'msg' => 'Credenciales del servicio BMSC no configuradas en el servidor.',
+                'data' => null,
+            ];
+        }
+        $aliasqr = now()->format('dmY');// año mes dia
+
+        $datosQR = [
+            'alias' => "{$id_usuario}_{$id_venta}_{$aliasqr}",
+            'identificador' => $id_venta,
+            'callback' => $callback,
+            'detalleGlosa' => "venta {$id_venta}",
+            'monto' => $montoGenerarQR,
+            'moneda' => 'BOB',
+            'fechaVencimiento' => now()->format('d/m/Y'),
+            'tipoSolicitud' => 'API',
+        ];
+
+        try {
+            $resultado = Http::withBasicAuth($user, $password)
+                ->acceptJson()
+                ->asJson()
+                ->timeout(30)
+                ->withOptions(['verify' => true])
+                ->post($url, $datosQR);
+
+            $json = $resultado->json();
+            $isJson = is_array($json);
+
+            Log::channel('bmsc')->info('Respuesta Servicio BMSC (RAW)', [
+                'status' => $resultado->status(),
+                'headers' => $resultado->headers(),
+                'body' => $resultado->body(),
+            ]);
+            // analizar
+            return [
+                'success' => (bool) ($json['success'] ?? $resultado->successful()),
+                'http_code' => $resultado->status(),
+                'msg' => $json['msg'] ?? ($resultado->successful() ? 'QR generado correctamente m1.' : 'Error al generar el QR en el banco.m2'),
+                'data' => $isJson ? [
+                    'qrId' => $json['qrId'] ?? null,
+                    'qrImageFisica' => $json['qrImageFisica'] ?? null,
+                    'dominio' => $json['dominio'] ?? null,
+                    'alias' => $json['alias'] ?? null,
+                    'identificador' => $json['identificador'] ?? $id_venta,
+                    'monto' => $json['monto'] ?? $montoGenerarQR,
+                    'imagen' => $json['imagen'] ?? ($json['resultsw']['objeto']['imagenQr'] ?? null), // ajusta según el campo real del QR cuando es true
+                ] : $resultado->body(),
+                'resultsw' => $isJson ? $json['resultsw'] : null,
+                'content_type' => $resultado->header('Content-Type'),
+            ];
+
+        } catch (ConnectionException $e) {
+            report($e);
+
+            return [
+                'success' => false,
+                'http_code' => 502,
+                'msg' => 'No se pudo conectar con el servicio bancario del ERP.',
+                'data' => null,
+            ];
+        } catch (\Throwable $e) {
+            report($e);
+
+            return [
+                'success' => false,
+                'http_code' => 500,
+                'msg' => 'Error interno inesperado al procesar la solicitud QR catch Servicio LARAVEL',
+                'data' => null,
+            ];
+        }
+    }
+
+    /**
+     * Calcula el saldo pendiente de una venta redondeado a 2 decimales.
+     */
+    public function ServSaldoPagoVenta(array $data): ?array
+    {
+        $id_venta = $data['id_venta'] ?? null;
+
+        if ($id_venta === null) {
+            return null;
+        }
+
+        $sql = "
+      
+        WITH detalle AS (
+            SELECT
+                id_venta,
+                COALESCE(SUM(venta_total_parcial), 0) AS total_detalle
+            FROM vw_sias_serv_venta_detalle
+            WHERE id_venta = :id_venta
+            AND et IS DISTINCT FROM 'X'
+            GROUP BY id_venta
+        ),
+        pagos AS (
+            SELECT
+                id_venta,
+                COALESCE(SUM(total_recibido), 0) AS total_pagado
+            FROM vw_sias_serv_forma_pago
+            WHERE id_venta = :id_venta
+            AND et IS DISTINCT FROM 'X'
+            GROUP BY id_venta
+        )
+        SELECT
+            v.id_venta,
+            ROUND(
+                COALESCE(d.total_detalle, 0) - COALESCE(p.total_pagado, 0),
+                2
+            ) AS saldo_venta_pagar,
+            COALESCE(d.total_detalle, 0) AS venta_total_parcial,
+            COALESCE(p.total_pagado, 0) AS venta_monto_pagado
+        FROM sias_serv_venta v
+        LEFT JOIN detalle d ON d.id_venta = v.id_venta
+        LEFT JOIN pagos p ON p.id_venta = v.id_venta
+        WHERE v.id_venta = :id_venta;
+        ";
+
+        $resultado = DB::connection('pgsql')->selectOne($sql, [
+            'id_venta' => (int) $id_venta,
+        ]);
+
+        return $resultado ? (array) $resultado : null;
+    }
+    /**
+     * Emite la factura de una venta consumiendo el motor impositivo externo.
+     *
+     * Replica la lógica de setFactura() legacy pero:
+     *  - Usa DB::connection('pgsql') en lugar de ADODB.
+     *  - Usa Http de Laravel en lugar de file_get_contents.
+     *  - Valida saldo antes de facturar (idempotencia).
+     *  - Devuelve array normalizado con nro_factura, url_pdf, etc.
+     */
+    public function setFacturaVenta(array $data): ?array
+    {
+        $idVenta = (int) ($data['id_venta'] ?? 0);
+
+        if ($idVenta <= 0) {
+            return [
+                'success' => false,
+                'msg' => 'ID de venta inválido.',
+                'data' => null,
+            ];
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // 1. IDEMPOTENCIA: ¿ya se facturó esta venta?
+        // ─────────────────────────────────────────────────────────────
+        $revisionMotor = $this->revisarFacturaEnMotor($idVenta);
+        // print_r($revisionMotor);
+        //exit;
+
+        if ($revisionMotor['success'] === true && !empty($revisionMotor['record_factura'])) {
+            $resultadoMotor = $revisionMotor['record_factura'];
+            $facturaNormalizada = $this->normalizarFacturaDesdeMotor($resultadoMotor);
+
+            // Complementar con datos locales si existen (url_pdf, id_factura, etc.)
+
+            return [
+                'success' => true,
+                'msg' => 'La venta ya estaba facturada (verificado en motor impositivo).',
+                'data' => array_merge($facturaNormalizada, [
+                    'ya_existia' => true,
+                    'origen' => 'motor',
+                ]),
+                'resultsw' => $revisionMotor
+            ];
+        }
+
+
+        // ─────────────────────────────────────────────────────────────
+        // 2. VALIDAR QUE LA VENTA ESTÉ TOTALMENTE PAGADA
+        // ─────────────────────────────────────────────────────────────
+        $saldoInfo = $this->ServSaldoPagoVenta(['id_venta' => $idVenta]);
+        if (!$saldoInfo) {
+            return [
+                'success' => false,
+                'msg' => 'No se encontró la venta para facturar.',
+                'data' => null,
+            ];
+        }
+
+        $saldoPendiente = round((float) ($saldoInfo['saldo_venta_pagar'] ?? 0), 2);
+        $venta_total_parcial = round((float) ($saldoInfo['venta_total_parcial'] ?? 0), 2);
+        $venta_monto_pagado = round((float) ($saldoInfo['venta_monto_pagado'] ?? 0), 2);
+
+        // Para facturar, NO debe haber saldo pendiente
+        if ($saldoPendiente > 0.01) {
+            return [
+                'success' => false,
+                'msg' => "La venta tiene saldo pendiente Bs({$saldoPendiente}); no se puede facturar hasta que esté completamente pagada.",
+                'data' => null,
+            ];
+        }
+        // Validar que el monto pagado coincida con el total de la venta
+        if ($venta_total_parcial > 0 && abs($venta_monto_pagado - $venta_total_parcial) > 0.01) {
+            return [
+                'success' => false,
+                'msg' => "El monto pagado Bs({$venta_monto_pagado}) no coincide con el total de la venta Bs({$venta_total_parcial}).",
+                'data' => null,
+            ];
+        }
+        // ─────────────────────────────────────────────────────────────
+        // 3. CONSULTAR FORMAS DE PAGO Y DETALLE DE LA VENTA
+        // ─────────────────────────────────────────────────────────────
+        $formasPago = DB::connection('pgsql')->select("
+        SELECT * FROM vw_sias_serv_forma_pago_venta WHERE id_venta = :id_venta
+    ", ['id_venta' => $idVenta]);
+
+        $detalles = DB::connection('pgsql')->select("
+        SELECT * FROM vw_sias_serv_venta_detalle WHERE id_venta = :id_venta
+    ", ['id_venta' => $idVenta]);
+
+        if (empty($detalles)) {
+            return [
+                'success' => false,
+                'msg' => 'No existe detalle de venta para procesar.',
+                'data' => null,
+            ];
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // 4. ARMAR PAYLOAD (cliente, cabecera, detalle, fpago)
+        // ─────────────────────────────────────────────────────────────
+        $payload = $this->armarPayloadFactura($detalles, $formasPago);
+        /* print_r($payload);
+         exit;*/
+
+        if ($payload === null) {
+            return [
+                'success' => false,
+                'msg' => 'No se pudo construir el payload de la factura.(El formato JSON para enviar Facturacion)',
+                'data' => null,
+            ];
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // 5. ENVIAR AL MOTOR IMPOSITIVO EXTERNO
+        // ─────────────────────────────────────────────────────────────
+        $resultado = $this->enviarFacturaMotor($payload);
+
+        Log::channel('bmsc')->info('Factura motor impositivo', [
+            'id_venta' => $idVenta,
+            'payload' => $payload,
+            'resultado' => $resultado,
+        ]);
+
+        if (!($resultado['success'] ?? false)) {
+            return [
+                'success' => false,
+                'msg' => $resultado['msg'] ?? 'Error al emitir la factura en el motor impositivo.',
+                'data' => null,
+            ];
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // 6. NORMALIZAR RESPUESTA (el motor devuelve estructura variable)
+        // ─────────────────────────────────────────────────────────────
+        $facturaMotor = $resultado['data'] ?? [];
+        $resultadoMotor = $facturaMotor['resultado'] ?? [];
+
+        $code = $facturaMotor['code'] ?? null;
+        $msg = $facturaMotor['msg'] ?? '';
+        $success = ((string) $code === '0');
+        // facturaNormalizada reemplzar en dato
+        $facturaNormalizada = $this->normalizarFacturaDesdeMotor($resultadoMotor);
+
+        return [
+            'success' => $success,
+            'msg' => (string) "El facturador Dice:" . $msg,
+            'data' => array_merge($facturaNormalizada, [
+                'ya_existia' => false,
+                'origen' => 'motor_nuevo',
+            ]),
+            'resultsw' => $facturaMotor
+        ];
+    }
+
+    private function armarPayloadFactura(array $detalles, array $formasPago): ?array
+    {
+        $descuentoTotal = 0;
+        $detalleItems = [];
+        $cliente = null;
+        $cabecera = null;
+
+        foreach ($detalles as $record) {
+            $record = (array) $record;
+
+            $descuentoTotal += $record['venta_detalle_descuento'] ?? 0;
+
+            // Legacy sobrescribe en cada iteración (último gana).
+            // Si se prefiere "primer registro", cambiar a: if ($cliente === null) { ... }
+            $cliente = [
+                'dirId' => $record['cliente_codigo_novus'] ?? '',
+                'dirCI' => $record['venta_nit'] ?? '',
+                'dirRuc' => trim((string) ($record['venta_nit'] ?? '')),
+                'dirRazonSocial' => $record['venta_nit_razon_social'] ?? '',
+                'dirNombre' => $record['cliente_nombre'] ?? '',
+                'dirAppPaterno' => $record['cliente_primer_apellido'] ?? '',
+                'dirAppMaterno' => $record['cliente_segundo_apellido'] ?? '',
+                'dirFonoUno' => $record['cliente_telefono'] ?? '',
+                'dirDireccion' => $record['cliente_direccion'] ?? '',
+                'dirInternet' => $record['venta_correo'] ?? '',
+                'tdiId' => $record['venta_tipo_documento'] ?? '',
+                'dirComplemento' => trim((string) ($record['venta_nit_complemento'] ?? '')),
+            ];
+
+            $periodoMes = date('m');
+
+            $cabecera = [
+                'pveId' => (string) ($record['punto_venta_codigo_externo'] ?? ''),
+                'tipoDocumento' => (string) ($record['categoria_codigo'] ?? ''),
+                'monId' => 'BOL',
+                'vntRazonSocial' => $record['venta_nit_razon_social'] ?? '',
+                'vntDescripcion' => $record['venta_descripcion'] ?? '',
+                'nroAutorizacion' => $record['venta_nro_autorizacion'] ?? '',
+                'idVentaSias' => $record['id_venta'] ?? '',
+                'idSucursal' => 'cbacen',
+                'vntNroFactura' => '',
+                'dosId' => (string) ($record['venta_documento_sector_codigo'] ?? ''),
+                'facturaMotor' => 'S',
+                'facNombreEstudiante' => trim((string) ($record['cliente_nombre_completo'] ?? '')),
+                'facPeriodoFacturado' => $periodoMes,
+                'facDescuentoAdicional' => (string) $descuentoTotal,
+            ];
+
+            $detalleItems[] = [
+                'artId' => $record['articulo_codigo_novus'] ?? '',
+                'uniid' => 'Und',
+                'pvdPrecioMoneda' => $record['venta_detalle_precio'] ?? 0,
+                'pvdCantidadVendida' => $record['venta_detalle_cantidad'] ?? 0,
+                'pvdCantidadEntregada' => $record['venta_detalle_cantidad'] ?? 0,
+                'pvdRecargoMoneda' => 0,
+                'pvdDescuentoMoneda' => 0,
+            ];
+        }
+
+        if ($cliente === null || $cabecera === null) {
+            return null;
+        }
+
+        $fpagoItems = [];
+        foreach ($formasPago as $recordPago) {
+            $recordPago = (array) $recordPago;
+
+            $referencia = '';
+            if (($recordPago['tdp_codigo'] ?? '') === 'CONCTACTE') {
+                $referencia = $recordPago['cliente_codigo'] ?? '';
+            } else {
+                $referencia = $recordPago['dpo_codigo'] ?? '';
+            }
+
+            $fpagoItems[] = [
+                'fpaTipo' => $recordPago['tdp_codigo'] ?? '',
+                'referencia' => $referencia,
+                'fpaMontoMoneda' => $recordPago['forma_pago_monto_pagado'] ?? 0,
+                'refDestino' => 'B',
+                'refIngreso' => $recordPago['dpo_descripcion'] ?? '',
+            ];
+        }
+
+        // Formato exacto que espera el motor (igual que setFactura):
+        return [
+            ['cliente' => $cliente],
+            ['cabecera' => $cabecera],
+            ['detalle' => $detalleItems],
+            ['fpago' => $fpagoItems],
+        ];
+    }
+    private function enviarFacturaMotor(array $payload): array
+    {
+        $url = config('services.motor_impositivo.url');
+        $user = config('services.motor_impositivo.user');
+        $pass = config('services.motor_impositivo.password');
+        Log::channel('bmsc')->info('Parametros de envio Facturacion', [
+            'url' => $url,
+            'payload' => $payload,
+        ]);
+
+        try {
+            $response = Http::withBasicAuth($user, $pass)
+                ->acceptJson()
+                ->asJson()
+                ->timeout(30)
+                ->withOptions(['verify' => false])  // el legacy usa verify_peer=false
+                ->post($url, $payload);
+
+            $json = $response->json();
+            Log::channel('bmsc')->info('Repuesta del servicio de Facturacion', [
+                'resultado' => $json,
+            ]);
+
+            if (!is_array($json)) {
+                return [
+                    'success' => false,
+                    'msg' => 'El motor impositivo devolvió una respuesta no JSON (HTTP ' . $response->status() . ').',
+                    'data' => null,
+                ];
+            }
+
+            return [
+                'success' => (bool) ($json['success'] ?? $response->successful()),
+                'msg' => $json['msg'] ?? ($response->successful() ? 'OK' : 'Error del motor impositivo.'),
+                'data' => $json['data'] ?? $json['record_factura'] ?? $json,
+            ];
+        } catch (ConnectionException $e) {
+            return [
+                'success' => false,
+                'msg' => 'No se pudo conectar con el motor impositivo.',
+                'data' => null,
+            ];
+        } catch (\Throwable $e) {
+            report($e);
+            return [
+                'success' => false,
+                'msg' => 'Error inesperado al facturar: ' . $e->getMessage(),
+                'data' => null,
+            ];
+        }
+    }
+
+
+    /**
+     * Consulta el motor impositivo para verificar si una venta ya fue facturada.
+     *
+     * Endpoint (según Postman):
+     *   GET {base}/api/vntTxnSias?vntIdSias={idVenta}
+     *
+     * .env: MOTOR_IMPOSITIVO_URL=http://10.0.0.32:8085/api/vntTxn
+     *   → base = http://10.0.0.32:8085
+     *   → endpoint revisión = http://10.0.0.32:8085/api/vntTxnSias
+     *
+     * Respuesta esperada:
+     *   {
+     *     "code": "0",
+     *     "msg": "Venta encontrada",
+     *     "state": "success",
+     *     "resultado": {
+     *       "vntIdNovus": "...",
+     *       "vntIdSias": "384538",
+     *       "vntEstado": "A",
+     *       "iptFacturaTxn": [ { "cuf": "...", "facNumeroFactura": "...", ... } ],
+     *       "iptDetTxn": [ ... ]
+     *     }
+     *   }
+     *
+     * Devuelve la misma estructura que el legacy setRevisarFactura():
+     *   success, title, msg, id_table, record_factura (resultado del motor)
+     */
+    private function revisarFacturaEnMotor(int $idVenta): array
+    {
+        $recordMsg = [
+            'success' => false,
+            'title' => 'ERROR',
+            'msg' => 'Error desconocido',
+            'id_table' => $idVenta,
+            'record_factura' => [],
+        ];
+
+        if ($idVenta <= 0) {
+            $recordMsg['msg'] = 'ID de venta inválido para revisión de factura.';
+            return $recordMsg;
+        }
+
+        $endpoint = rtrim((string) config('services.motor_impositivo.url_revision'), '/');
+        $user = config('services.motor_impositivo.user');
+        $pass = config('services.motor_impositivo.password');
+
+        if ($endpoint === '' || empty($user) || empty($pass)) {
+            $recordMsg['msg'] = 'Endpoint o credenciales de revisión del motor impositivo no configuradas.';
+            Log::channel('bmsc')->error('Revisión de factura: configuración incompleta', [
+                'id_venta' => $idVenta,
+                'endpoint' => $endpoint,
+            ]);
+            return $recordMsg;
+        }
+
+        try {
+            $response = Http::withBasicAuth($user, $pass)
+                ->acceptJson()
+                ->timeout(30)
+                ->withOptions(['verify' => false])
+                ->get($endpoint, [
+                    'vntIdSias' => $idVenta,
+                ]);
+
+            $json = $response->json();
+            print_r($json);
+
+            Log::channel('bmsc')->info('Revisión de factura en motor impositivo', [
+                'id_venta' => $idVenta,
+                'endpoint' => $endpoint,
+                'status' => $response->status(),
+                'body' => $response->body(),
+            ]);
+
+            if (!is_array($json)) {
+                $recordMsg['msg'] = 'El motor impositivo devolvió una respuesta no JSON (HTTP ' . $response->status() . ').';
+                return $recordMsg;
+            }
+
+            $msg = $json['msg'] ?? 'Error desconocido';
+            $recordMsg['msg'] = $msg . ' Revision NAC';
+
+            $code = $json['code'] ?? null;
+            $state = $json['state'] ?? null;
+
+            if ((string) $code !== '0' || (string) $state !== 'success' || empty($json['resultado'])) {
+                return $recordMsg;
+            }
+
+            $dataResultado = $json['resultado'];
+
+            if (!isset($dataResultado['iptFacturaTxn']) || !is_array($dataResultado['iptFacturaTxn'])) {
+                return $recordMsg;
+            }
+
+            $iptFacturaTxn = $dataResultado['iptFacturaTxn'];
+            if (empty($iptFacturaTxn[0])) {
+                return $recordMsg;
+            }
+
+            $factura = $iptFacturaTxn[0];
+            $nroAutorizacion = isset($factura['cuf']) ? trim((string) $factura['cuf']) : '';
+            $ordNroFactura = isset($factura['facNumeroFactura']) ? trim((string) $factura['facNumeroFactura']) : '';
+
+            if ($nroAutorizacion === '' || $ordNroFactura === '') {
+                return $recordMsg;
+            }
+
+            $recordMsg['success'] = true;
+            $recordMsg['title'] = 'OK';
+            $recordMsg['msg'] = $msg;
+            $recordMsg['record_factura'] = $dataResultado;
+
+            return $recordMsg;
+
+        } catch (ConnectionException $e) {
+            report($e);
+            $recordMsg['msg'] = 'No se pudo conectar con el motor impositivo para revisar la factura.';
+            Log::channel('bmsc')->error('Revisión de factura: ConnectionException', [
+                'id_venta' => $idVenta,
+                'endpoint' => $endpoint,
+                'error' => $e->getMessage(),
+            ]);
+            return $recordMsg;
+
+        } catch (\Throwable $e) {
+            report($e);
+            $recordMsg['msg'] = 'Error inesperado al revisar factura: ' . $e->getMessage();
+            Log::channel('bmsc')->error('Revisión de factura: Throwable', [
+                'id_venta' => $idVenta,
+                'endpoint' => $endpoint,
+                'error' => $e->getMessage(),
+            ]);
+            return $recordMsg;
+        }
+    }
+    /**
+     * Normaliza el bloque "resultado" del motor impositivo (iptFacturaTxn / iptDetTxn)
+     * a la estructura estándar de factura que usa setFacturaVenta.
+     */
+    private function normalizarFacturaDesdeMotor(array $resultadoMotor): array
+    {
+        $iptFacturaTxn = $resultadoMotor['iptFacturaTxn'][0] ?? [];
+        $iptDetTxn = $resultadoMotor['iptDetTxn'] ?? [];
+
+        $montoTotalMotor = 0.0;
+        foreach ($iptDetTxn as $item) {
+            $montoTotalMotor += (float) ($item['idfSubTotal'] ?? 0);
+        }
+        $montoTotal = round($montoTotalMotor, 2);
+
+        return [
+            'vntIdNovus' => $resultadoMotor['vntIdNovus'] ?? '',
+            'vntIdSias' => $resultadoMotor['vntIdSias'] ?? 0,
+            'vntEstado' => $resultadoMotor['vntEstado'] ?? '',
+            'monto_total' => $montoTotal,
+            'nit_cliente' => $iptFacturaTxn['ideNIT'] ?? '',
+            'id_tabla' => $iptFacturaTxn['facId'] ?? '',
+            'nro_factura' => $iptFacturaTxn['facNumeroFactura'] ?? '',
+            'cuf' => $iptFacturaTxn['cuf'] ?? '',
+            'cufd' => $iptFacturaTxn['cufd'] ?? '',
+            'fecha_emision' => $iptFacturaTxn['facFechaEmision'] ?? '',
+            'nit_emison' => $iptFacturaTxn['facNitEmisor'] ?? '',
+            'leyenda' => $iptFacturaTxn['facLeyenda'] ?? '',
+            'pv' => $iptFacturaTxn['pveId'] ?? 0,
+            'razon_social' => $iptFacturaTxn['facNombreRazonSocial'] ?? '',
+            'tc' => $iptFacturaTxn['facTipoCambio'] ?? 1,
+            'municipio' => $iptFacturaTxn['facMunicipio'] ?? '',
+            'monto_gif_card' => $iptFacturaTxn['facMontoGiftCard'] ?? 0,
+            'descuento_adicional' => $iptFacturaTxn['facDescuentoAdicional'] ?? 0,
+            'descuento_credito_debito' => $iptFacturaTxn['facMontoDescuentoCreditoDebito'] ?? 0,
+            'monto_descuento' => $iptFacturaTxn['facMontoDescuento'] ?? 0,
+            'codigo_sucursal' => $iptFacturaTxn['sucid'] ?? 0,
+            'nombre_sucursal' => $iptFacturaTxn['sucNombre'] ?? '',
+            'direccion_sucursal' => $iptFacturaTxn['sucDireccion'] ?? '',
+            'telefono_sucursal' => $iptFacturaTxn['sucFono'] ?? '',
+            'ipc_codigo' => $iptFacturaTxn['ipcCodigo'] ?? 1,
+            'ipc_descripcion' => $iptFacturaTxn['ipcDescripcion'] ?? '',
+            'razon_social_emisor' => $iptFacturaTxn['iderazonSocialEmisor'] ?? '',
+            'leyenda_fuera_linea' => $iptFacturaTxn['ideLeyendaFueraDeLinea'] ?? '',
+            'nombre_punto_venta' => $iptFacturaTxn['pveNombre'] ?? '',
+            'qr_link' => $iptFacturaTxn['Qr'] ?? '',
+            'estado_impuesto' => $iptFacturaTxn['facEstadoImpuesto'] ?? '',
+            'nombre_cliente' => $iptFacturaTxn['facNombreEstudiante'] ?? '',
+            'periodo_factura' => $iptFacturaTxn['facPeriodoFacturado'] ?? '',
+            'data_factura' => $resultadoMotor,
+        ];
+    }
+}
