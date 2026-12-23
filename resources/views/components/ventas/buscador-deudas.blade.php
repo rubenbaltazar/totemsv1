@@ -2,7 +2,6 @@
 
 use Livewire\Component;
 use Livewire\Attributes\On;
-use Livewire\Attributes\Title;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
@@ -41,11 +40,15 @@ new class extends Component {
     public ?string $errorFactura = null;
     public ?string $cliente = null;
 
-    // --- Datos Fiscales Editables (modal de pago confirmado) ---
+    // --- Datos Fiscales Editables ---
     public ?string $clienteNit = null;
     public ?string $clienteRazonSocial = null;
     public ?string $clienteNitComplemento = null;
     public bool $editandoDatosFiscales = false;
+
+    // --- Inactividad (auto-cierre tótem) ---
+    public int $segundosInactivo = 0;
+    public int $maxSegundosInactivo = 60; // 60 segundos con wire:poll.1s
 
     private const ID_USUARIO_DEFAULT = 1;
 
@@ -56,11 +59,74 @@ new class extends Component {
 
     private function getApiToken(): string
     {
-        return config('services.api.token') ?? '';
+        $token = config('services.api.token') ?? '';
+        if ($token === '') {
+            throw new \RuntimeException('Token de API no configurado (services.api.token).');
+        }
+        return $token;
+    }
+
+    // =========================================================
+    // INACTIVIDAD
+    // =========================================================
+
+    private function reiniciarInactividad(): void
+    {
+        $this->segundosInactivo = 0;
+    }
+
+    private function hayActividadEnPantalla(): bool
+    {
+        return trim($this->criterio) !== ''
+            || count($this->resultados) > 0
+            || $this->modalQrAbierto
+            || $this->buscado
+            || $this->datosFactura !== null;
+    }
+
+    public function tickInactividad(): void
+    {
+        // Si hay factura abierta (modal de impresión), no contar
+        if ($this->datosFactura !== null) {
+            $this->segundosInactivo = 0;
+            return;
+        }
+
+        // Si no hay nada en pantalla, no contar
+        if (!$this->hayActividadEnPantalla()) {
+            $this->segundosInactivo = 0;
+            return;
+        }
+
+        $this->segundosInactivo++;
+
+        if ($this->segundosInactivo >= $this->maxSegundosInactivo) {
+            $this->segundosInactivo = 0;
+            $this->volverAlInicio();
+        }
+    }
+
+    // =========================================================
+    // BÚSQUEDA
+    // =========================================================
+
+    public function updatedCriterio(): void
+    {
+        $this->reiniciarInactividad();
+    }
+
+    public function updatedTipo(): void
+    {
+        $this->reiniciarInactividad();
     }
 
     public function buscarDeuda(): void
     {
+        $this->reiniciarInactividad();
+        $this->modalQrAbierto = false;
+        $this->ventaSeleccionada = null;
+        $this->resetErrorQr();
+
         $this->criterio = trim($this->criterio);
         $this->validate(
             [
@@ -82,6 +148,7 @@ new class extends Component {
         try {
             $response = Http::withToken($this->getApiToken())
                 ->acceptJson()
+                ->connectTimeout(5)
                 ->timeout(15)
                 ->get($this->getApiUrl('/ventas/deudas'), [
                     'tipo' => $this->tipo,
@@ -101,8 +168,6 @@ new class extends Component {
 
             foreach ($this->resultados as $r) {
                 $et = strtoupper((string) ($r['et'] ?? ''));
-
-                // Solo contar/sumar si et es  R
                 if (in_array($et, ['R'], true)) {
                     $this->totalDeudas++;
                     $this->total += (float) ($r['saldo_venta_pagar'] ?? 0);
@@ -118,8 +183,13 @@ new class extends Component {
         }
     }
 
+    // =========================================================
+    // QR
+    // =========================================================
+
     public function mostrarQrPago(int|string $idVenta, string $aliasqr = 'A'): void
     {
+        $this->reiniciarInactividad();
         $this->resetErrorQr();
         if ($this->criterio !== '') {
             $this->buscarDeuda();
@@ -139,48 +209,49 @@ new class extends Component {
             $this->modalQrAbierto = true;
             return;
         }
-        $this->cliente = $this->ventaSeleccionada['cliente_nombre_completo'];
+
+        $this->cliente = $this->ventaSeleccionada['cliente_nombre_completo'] ?? null;
         $this->cargarDatosFiscalesDesdeVenta();
 
         $et = $this->ventaSeleccionada['et'] ?? '';
         $saldoPagar = (float) ($this->ventaSeleccionada['saldo_venta_pagar'] ?? 0);
 
-        // Si ya está pagada y sin saldo, facturar directo
         if ($et === 'P' && $saldoPagar <= 0) {
             $this->abrirFacturacionDirecta($idVenta);
             return;
         }
 
-        // Si está facturada, no generar QR; redirigir a reimpresión
         if ($et === 'A') {
             $this->reimprimirFactura($idVenta);
             return;
         }
 
-        // Si es anulada, rechazar
         if ($et === 'X') {
             $this->errorQr = 'Esta venta está anulada y no puede pagarse ni facturarse.';
             $this->modalQrAbierto = true;
             return;
         }
+
         $id_usuario = self::ID_USUARIO_DEFAULT;
         $id_venta = $this->ventaSeleccionada['id_venta'];
 
         try {
             $response = Http::withToken($this->getApiToken())
                 ->acceptJson()
+                ->connectTimeout(5)
                 ->timeout(20)
                 ->get($this->getApiUrl('/ventas/qr/bmsc'), [
                     'id_usuario' => $id_usuario,
                     'id_venta' => $id_venta,
                     'monto' => $saldoPagar,
+                    'alias' => $aliasqr,
                 ]);
             $resultadoJson = $response->json();
 
             Log::channel('bmsc')->info('Respuesta QR BMSC Blade', [
                 'status' => $response->status(),
                 'ok' => $response->successful(),
-                'body' => $response->json(),
+                'body' => $resultadoJson,
             ]);
 
             if ($response->failed()) {
@@ -191,6 +262,7 @@ new class extends Component {
             if (!is_array($response->json('data'))) {
                 throw new \RuntimeException('El servicio bancario no devolvió una estructura válida en data.');
             }
+
             $qr_datos = $this->extraerDatosQr($resultadoJson);
             if (!$qr_datos['imagen_url']) {
                 throw new \RuntimeException(
@@ -204,13 +276,11 @@ new class extends Component {
             $this->identificador = $qr_datos['identificador'];
 
             $this->qrMensaje = $qr_datos['msg'];
-            $this->qrMontoPagado = (float) ($qr_datos['monto'] ?? $saldoPagar);// monto del qr pagado en el momento.
+            $this->qrMontoPagado = (float) ($qr_datos['monto'] ?? $saldoPagar);
 
             $this->esperandoPago = true;
             $this->intentosVerificacion = 0;
             $this->reanudaciones = 0;
-            //pagoConfirmado
-
         } catch (\Throwable $e) {
             $this->errorQr = 'No se pudo generar el QR: ' . $e->getMessage();
         }
@@ -221,12 +291,13 @@ new class extends Component {
     private function extraerDatosQr(array $respuesta): array
     {
         $data = $respuesta['data'] ?? $respuesta ?? [];
-
         if (isset($data['data']) && is_array($data['data'])) {
             $data = $data['data'];
         }
 
-        $mensaje = ($respuesta['msg'] ?? null);
+        $mensajeRaw = $respuesta['msg'] ?? null;
+        $mensaje = is_string($mensajeRaw) ? $mensajeRaw : null;
+
         $dominio = $data['dominio'] ?? null;
         $ruta = $data['qrImageFisicaUbicacion'] ?? null;
         $nombre = $data['qrImageFisica'] ?? null;
@@ -248,7 +319,8 @@ new class extends Component {
             'imagen_url' => $imagenUrl,
             'qrId' => $qrId ?: 0,
             'alias' => $alias ?: 0,
-            'identificador' => $identificador ?: 0,
+            // Fallback al id_venta de la venta seleccionada si el backend no envía identificador
+            'identificador' => $identificador ?: ($this->ventaSeleccionada['id_venta'] ?? 0),
             'monto' => $monto,
             'msg' => $mensaje,
         ];
@@ -260,6 +332,7 @@ new class extends Component {
             return;
         }
 
+        $this->reiniciarInactividad();
         $this->intentosVerificacion++;
 
         if ($this->intentosVerificacion > $this->maxIntentos) {
@@ -268,14 +341,14 @@ new class extends Component {
         }
 
         try {
-            // Parametros verificacion estado
             Log::channel('bmsc')->info('Parametros Verificacion Estado', [
                 'qrId' => $this->qrId,
-                'id_venta' => $this->identificador
+                'id_venta' => $this->identificador,
             ]);
 
             $response = Http::withToken($this->getApiToken())
                 ->acceptJson()
+                ->connectTimeout(5)
                 ->timeout(10)
                 ->get($this->getApiUrl('/ventas/qr/estadoerp'), [
                     'qrId' => $this->qrId,
@@ -283,6 +356,7 @@ new class extends Component {
                 ]);
 
             Log::channel('bmsc')->info('log verificarPago respuesta Servicio', [
+                'status' => $response->status(),
                 'response' => $response->json(),
             ]);
 
@@ -296,7 +370,11 @@ new class extends Component {
                 if ($estadoReal === 'PAGADO') {
                     $this->esperandoPago = false;
                     $this->pagoConfirmado = true;
+                    $this->reiniciarInactividad();
                     $this->dispatch('pago-confirmado', idVenta: $this->ventaSeleccionada['id_venta'] ?? null);
+                } elseif (in_array($estadoReal, ['EXPIRADO', 'ANULADO', 'ERROR', 'VENCIDO'], true)) {
+                    $this->esperandoPago = false;
+                    $this->errorQr = 'El QR ha expirado o fue invalidado por el banco. Genere uno nuevo.';
                 }
             }
         } catch (\Throwable $e) {
@@ -304,9 +382,10 @@ new class extends Component {
         }
     }
 
-
     public function reanudarVerificacion(): void
     {
+        $this->reiniciarInactividad();
+
         if (!$this->qrId) {
             return;
         }
@@ -330,8 +409,14 @@ new class extends Component {
         $this->verificarPago();
     }
 
+    // =========================================================
+    // FACTURACIÓN
+    // =========================================================
+
     public function facturarEImprimir(bool $esReimpresion = false): void
     {
+        $this->reiniciarInactividad();
+
         if (!$this->ventaSeleccionada || $this->facturando) {
             return;
         }
@@ -346,14 +431,11 @@ new class extends Component {
             return;
         }
 
-        // Normaliza complemento antes de validar (por si el cliente escribió y no perdió foco)
         if ($this->clienteNitComplemento !== null) {
             $v = trim((string) $this->clienteNitComplemento);
             $this->clienteNitComplemento = $v === '' ? null : strtoupper($v);
         }
 
-        // Validar datos fiscales SOLO cuando es una emisión nueva.
-        // En reimpresión la factura ya existe y no se deben tocar los datos.
         if (!$esReimpresion) {
             $this->validate($this->rulesFiscales(), $this->messagesFiscales());
         }
@@ -362,30 +444,33 @@ new class extends Component {
         $this->errorFactura = null;
 
         try {
-            // Datos fiscales: en emisión nueva salen de las props del modal
-            // (editables por el cliente). En reimpresión caen al dato original
-            // de la venta para no romper si el NIT original no cumple la regex.
             if ($esReimpresion) {
                 $nitParaFactura = (string) ($this->ventaSeleccionada['venta_nit'] ?? '0');
                 $razonParaFactura = (string) ($this->ventaSeleccionada['venta_nit_razon_social'] ?? 'SIN NOMBRE');
-                $complParaFactura = $this->ventaSeleccionada['venta_nit_complemento'] ?? null;
+
+                $complRaw = $this->ventaSeleccionada['venta_nit_complemento'] ?? null;
+                $complTrim = trim((string) $complRaw);
+                $complParaFactura = $complTrim === '' ? null : strtoupper($complTrim);
             } else {
                 $nitParaFactura = (string) $this->clienteNit;
                 $razonParaFactura = (string) $this->clienteRazonSocial;
-                $complParaFactura = $this->clienteNitComplemento;
+
+                $complTrim = trim((string) $this->clienteNitComplemento);
+                $complParaFactura = $complTrim === '' ? null : strtoupper($complTrim);
             }
 
             $payloadFactura = [
                 'id_venta' => (int) $this->ventaSeleccionada['id_venta'],
                 'cliente_nit' => $nitParaFactura !== '' ? $nitParaFactura : '0',
                 'cliente_razon_social' => $razonParaFactura !== '' ? $razonParaFactura : 'SIN NOMBRE',
-                'cliente_complemento' => $complParaFactura, //  VERIFICAR: nombre del key con tu backend (null si vacío)
+                'cliente_complemento' => $complParaFactura,
                 'id_usuario' => self::ID_USUARIO_DEFAULT,
             ];
 
             $response = Http::withToken($this->getApiToken())
                 ->acceptJson()
                 ->asJson()
+                ->connectTimeout(5)
                 ->timeout(25)
                 ->post($this->getApiUrl('/ventas/cognos/facturar'), $payloadFactura);
 
@@ -427,6 +512,7 @@ new class extends Component {
             }
 
             $this->datosFactura = $factura;
+            $this->reiniciarInactividad();
 
             if ($yaExistia || $origen === 'motor') {
                 $this->dispatch('notify', [
@@ -443,8 +529,6 @@ new class extends Component {
             $this->dispatch('imprimir-factura', factura: $this->datosFactura);
 
         } catch (\Illuminate\Validation\ValidationException $e) {
-            // La validación fiscal falló: NO es un error de facturación,
-            // es un error de formulario. Dejamos que Livewire lo muestre en los @error.
             throw $e;
         } catch (\Throwable $e) {
             $this->errorFactura = 'Pago recibido, pero hubo un problema al facturar: ' . $e->getMessage();
@@ -459,6 +543,7 @@ new class extends Component {
 
     public function abrirFacturacionDirecta(int|string $id_venta): void
     {
+        $this->reiniciarInactividad();
         $this->resetErrorQr();
 
         $this->ventaSeleccionada = collect($this->resultados)
@@ -473,15 +558,13 @@ new class extends Component {
         $et = $this->ventaSeleccionada['et'] ?? '';
         $saldoPagar = (float) ($this->ventaSeleccionada['saldo_venta_pagar'] ?? 0);
 
-        // Solo se factura directo si ya está pagada (P) y sin saldo pendiente
-        if ($et !== 'P') {
-            $this->errorQr = "Esta venta no está marcada como pagada (estado: {$et}). No se puede facturar directamente.";
+        if ($et !== 'P' || $saldoPagar > 0) {
+            $this->errorQr = "Esta venta no está marcada como pagada (estado: {$et}) o aún tiene saldo pendiente. No se puede facturar directamente.";
             $this->modalQrAbierto = true;
             return;
         }
-        $this->qrMontoPagado = $this->ventaSeleccionada['total_pago_recibido'];// monto del qr pagado en el momento.
 
-
+        $this->qrMontoPagado = (float) ($this->ventaSeleccionada['total_pago_recibido'] ?? 0);
         $this->cliente = $this->ventaSeleccionada['cliente_nombre_completo'] ?? null;
         $this->cargarDatosFiscalesDesdeVenta();
         $this->datosFactura = null;
@@ -491,6 +574,7 @@ new class extends Component {
 
     public function reimprimirFactura($idVenta): void
     {
+        $this->reiniciarInactividad();
         $idVenta = (int) $idVenta;
         if ($idVenta <= 0) {
             $this->dispatch('notify', ['type' => 'error', 'msg' => 'ID de venta inválido.']);
@@ -503,15 +587,20 @@ new class extends Component {
             return;
         }
 
+        if (($venta['et'] ?? '') !== 'A') {
+            $this->dispatch('notify', [
+                'type' => 'error',
+                'msg' => 'La venta no está facturada. No se puede reimprimir.',
+            ]);
+            return;
+        }
+
         $this->resetErrorQr();
         $this->ventaSeleccionada = $venta;
         $this->cliente = $venta['cliente_nombre_completo'] ?? null;
         $this->cargarDatosFiscalesDesdeVenta();
         $this->pagoConfirmado = true;
         $this->qrMontoPagado = (float) ($venta['venta_total_parcial'] ?? 0);
-
-
-        // Resetea datos de factura previos para evitar reimpresión cruzada
         $this->datosFactura = null;
 
         $this->facturarEImprimir(true);
@@ -522,29 +611,41 @@ new class extends Component {
     {
         $this->datosFactura = null;
         $this->errorFactura = null;
+        $this->reiniciarInactividad();
+
+        if ($this->pagoConfirmado && $this->modalQrAbierto) {
+            $this->volverAlInicio();
+        }
     }
 
-    // --- Datos Fiscales: hidratación, validación y acciones ---
+    private function volverAlInicio(): void
+    {
+        $this->modalQrAbierto = false;
+        $this->ventaSeleccionada = null;
+        $this->resetErrorQr();
 
-    /**
-     * Hidrata las props de datos fiscales desde la venta seleccionada.
-     * Se llama en cada punto donde se abre el modal con una venta.
-     */
+        $this->reset(['criterio', 'resultados', 'total', 'totalDeudas', 'buscado', 'mensaje']);
+        $this->tipo = 'codigo';
+        $this->segundosInactivo = 0;
+    }
+
+    // =========================================================
+    // DATOS FISCALES
+    // =========================================================
+
     private function cargarDatosFiscalesDesdeVenta(): void
     {
         $v = $this->ventaSeleccionada ?? [];
 
         $this->clienteNit = (string) ($v['venta_nit'] ?? '');
         $this->clienteRazonSocial = (string) ($v['venta_nit_razon_social'] ?? '');
-        $this->clienteNitComplemento = (string) ($v['venta_nit_complemento'] ?? '');
+
+        $compl = trim((string) ($v['venta_nit_complemento'] ?? ''));
+        $this->clienteNitComplemento = $compl === '' ? null : strtoupper($compl);
 
         $this->editandoDatosFiscales = false;
     }
 
-    /**
-     * Reglas de validación para los datos fiscales.
-     * El complemento es opcional; si se ingresa, debe ser exactamente 3 alfanuméricos.
-     */
     private function rulesFiscales(): array
     {
         return [
@@ -566,24 +667,18 @@ new class extends Component {
         ];
     }
 
-    /**
-     * Normaliza el complemento en cada cambio: mayúsculas y trim.
-     * Si queda vacío, se guarda como null.
-     */
     public function updatedClienteNitComplemento($value): void
     {
         $v = trim((string) $value);
         $this->clienteNitComplemento = $v === '' ? null : strtoupper($v);
+        $this->reiniciarInactividad();
     }
 
-    /**
-     * Toggle: muestra u oculta los inputs de edición fiscal.
-     * No guarda nada; los datos se consumen directo en facturarEImprimir().
-     */
     public function editarDatosFiscales(): void
     {
         $this->editandoDatosFiscales = !$this->editandoDatosFiscales;
         $this->resetValidation(['clienteNit', 'clienteRazonSocial', 'clienteNitComplemento']);
+        $this->reiniciarInactividad();
     }
 
     private function resetErrorQr(): void
@@ -604,7 +699,6 @@ new class extends Component {
         $this->alias = null;
         $this->identificador = null;
 
-        // Datos fiscales editables
         $this->clienteNit = null;
         $this->clienteRazonSocial = null;
         $this->clienteNitComplemento = null;
@@ -613,28 +707,35 @@ new class extends Component {
 
     public function cerrarModalQr(): void
     {
-        $debeRefrescar = $this->pagoConfirmado && $this->criterio !== '';
+        $this->reiniciarInactividad();
+        $yaPago = $this->pagoConfirmado;
 
         $this->modalQrAbierto = false;
         $this->ventaSeleccionada = null;
         $this->resetErrorQr();
 
-        if ($debeRefrescar) {
-            $this->buscarDeuda();
+        if ($yaPago) {
+            $this->volverAlInicio();
+        } elseif (trim($this->criterio) !== '') {
+            try {
+                $this->buscarDeuda();
+            } catch (\Illuminate\Validation\ValidationException $e) {
+                // criterio inválido: no romper el cierre
+            }
         }
     }
 
     public function limpiar(): void
     {
-
-        $this->reset(['criterio', 'resultados', 'total', 'totalDeudas', 'buscado', 'mensaje']);
-        $this->cerrarModalQr();
-        $this->tipo = 'codigo';
+        $this->volverAlInicio();
     }
 };
 ?>
 
 <div class="min-h-screen bg-slate-100 flex flex-col font-sans">
+
+    {{-- Auto-cierre por inactividad (PHP + wire:poll) --}}
+    <div wire:poll.1s="tickInactividad" class="hidden" aria-hidden="true"></div>
 
     {{-- CABECERA CORPORATIVA CBA --}}
     <header class="bg-white shadow-sm border-b-4 border-[#1a3673] py-4 px-8 flex items-center gap-6">
@@ -655,9 +756,9 @@ new class extends Component {
                 <div class="md:col-span-3">
                     <select wire:model="tipo"
                         class="w-full h-20 border-2 border-slate-300 rounded-2xl px-5 text-xl font-bold text-slate-700 bg-slate-50 focus:border-[#1a3673] focus:ring-4 focus:ring-blue-100 transition-all cursor-pointer">
-                        <option value="codigo">Código / Venta</option>
-                        <option value="ci">Cédula / NIT</option>
-                        <option value="apellido">Apellido</option>
+                        <option value="codigo">Código Cliente</option>
+                        <option value="ci">CI</option>
+                        <option value="apellido">Apellido Paterno</option>
                     </select>
                 </div>
 
@@ -703,7 +804,7 @@ new class extends Component {
             </form>
         </div>
 
-        {{-- cuando existe mensaje se activa--}}
+        {{-- Mensaje --}}
         @if($mensaje)
             <div class="bg-white rounded-3xl shadow-lg border border-slate-200 p-12 text-center">
                 <p class="text-2xl text-slate-500 font-bold">{{ $mensaje }}</p>
@@ -713,13 +814,12 @@ new class extends Component {
         {{-- 2. RESULTADOS --}}
         @if($buscado && count($resultados) > 0)
 
-            {{-- Banner Resumen Superior --}}
             <div
                 class="bg-[#1a3673] text-white rounded-3xl p-6 sm:px-10 mb-8 shadow-xl flex flex-col sm:flex-row sm:justify-between sm:items-center gap-6">
                 <div>
                     <span class="text-sm uppercase tracking-widest text-blue-200 font-bold block">Resumen de deudas</span>
                     <span class="text-2xl font-medium text-white mt-1 block">
-                        Se encontraron <strong class="text-white text-4xl">{{ $totalDeudas  }}</strong> deuda(s)
+                        Se encontraron <strong class="text-white text-4xl">{{ $totalDeudas }}</strong> deuda(s)
                     </span>
                 </div>
                 <div class="sm:text-right bg-white p-5 rounded-2xl shadow-inner">
@@ -730,11 +830,10 @@ new class extends Component {
                 </div>
             </div>
 
-            {{-- Grid de Tarjetas --}}
             <div class="grid grid-cols-1 xl:grid-cols-2 gap-8">
                 @foreach($resultados as $row)
-                    @php                        
-                                                                                                                                                                                        $venta_total_parcial = (float) ($row['venta_total_parcial'] ?? 0);
+                    @php
+                        $venta_total_parcial = (float) ($row['venta_total_parcial'] ?? 0);
                         $et = $row['et'] ?? '';
                         $estado = match (true) {
                             $et === 'X' => 'anulado',
@@ -746,41 +845,37 @@ new class extends Component {
                         $esPagado = $estado === 'pagado';
                         $esFacturado = $estado === 'facturado';
                         $esAnulado = $estado === 'anulado';
-                        $esDeuda = $estado === 'deuda';
-
-
                     @endphp
 
                     <div wire:key="deuda-card-{{ $row['id_venta'] }}"
                         class="bg-white border-2 border-slate-200 rounded-3xl shadow-sm hover:shadow-xl transition-all duration-200 flex flex-col justify-between overflow-hidden">
 
                         <div>
-                            {{-- Cabecera --}}
                             <div
                                 class="px-8 py-5 border-b-2 flex justify-between items-center
-                                                                                                                                                                                    @if($esAnulado) bg-slate-200 border-slate-300
-                                                                                                                                                                                    @elseif($esFacturado) bg-emerald-100 border-emerald-300
-                                                                                                                                                                                    @elseif($esPagado) bg-orange-100 border-orange-300
-                                                                                                                                                                                    @else bg-slate-50 border-slate-200
-                                                                                                                                                                                    @endif">
+                                @if($esAnulado) bg-slate-200 border-slate-300
+                                @elseif($esFacturado) bg-emerald-100 border-emerald-300
+                                @elseif($esPagado) bg-orange-100 border-orange-300
+                                @else bg-slate-50 border-slate-200
+                                @endif">
 
                                 <span
                                     class="inline-flex items-center px-5 py-2 rounded-xl text-xl font-black font-mono tracking-wider
-                                                                                                                                                                                        @if($esAnulado) bg-slate-300 text-slate-600 line-through
-                                                                                                                                                                                        @elseif($esFacturado) bg-emerald-200 text-emerald-800
-                                                                                                                                                                                        @elseif($esPagado) bg-orange-200 text-orange-800
-                                                                                                                                                                                        @else bg-blue-100 text-[#1a3673]
-                                                                                                                                                                                        @endif">
+                                    @if($esAnulado) bg-slate-300 text-slate-600 line-through
+                                    @elseif($esFacturado) bg-emerald-200 text-emerald-800
+                                    @elseif($esPagado) bg-orange-200 text-orange-800
+                                    @else bg-blue-100 text-[#1a3673]
+                                    @endif">
                                     VENTA ID:{{ $row['id_venta'] }} — {{ strtoupper($estado) }}
                                 </span>
 
                                 <div
                                     class="flex items-center gap-2 text-lg font-bold
-                                                                                                                                                                                        @if($esAnulado) text-slate-500
-                                                                                                                                                                                        @elseif($esFacturado) text-emerald-700
-                                                                                                                                                                                        @elseif($esPagado) text-orange-700
-                                                                                                                                                                                        @else text-slate-500
-                                                                                                                                                                                        @endif">
+                                    @if($esAnulado) text-slate-500
+                                    @elseif($esFacturado) text-emerald-700
+                                    @elseif($esPagado) text-orange-700
+                                    @else text-slate-500
+                                    @endif">
                                     <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24"
                                         stroke="currentColor">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"
@@ -800,7 +895,6 @@ new class extends Component {
                                 </div>
                             </div>
 
-                            {{-- Cuerpo --}}
                             <div class="p-8 space-y-6">
                                 <div>
                                     <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">
@@ -851,11 +945,11 @@ new class extends Component {
                                         </span>
                                         <span
                                             class="text-4xl font-black
-                                                                                                                                                                                                @if($esAnulado) text-slate-400 line-through
-                                                                                                                                                                                                @elseif($esFacturado) text-emerald-600
-                                                                                                                                                                                                @elseif($esPagado) text-emerald-600
-                                                                                                                                                                                                @else text-[#cc2027]
-                                                                                                                                                                                                @endif">
+                                            @if($esAnulado) text-slate-400 line-through
+                                            @elseif($esFacturado) text-emerald-600
+                                            @elseif($esPagado) text-emerald-600
+                                            @else text-[#cc2027]
+                                            @endif">
                                             Bs. {{ number_format($venta_total_parcial, 2, ',', '.') }}
                                         </span>
                                     </div>
@@ -863,7 +957,6 @@ new class extends Component {
                             </div>
                         </div>
 
-                        {{-- Pie de tarjeta --}}
                         <div class="px-8 py-6 bg-slate-50 border-t border-slate-200">
                             @if($esAnulado)
                                 <div
@@ -886,17 +979,7 @@ new class extends Component {
                                         <path stroke-linecap="round" stroke-linejoin="round"
                                             d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
                                     </svg>
-                                    <svg wire:loading wire:target="reimprimirFactura('{{ $row['id_venta'] }}')"
-                                        class="animate-spin h-10 w-10 text-white" xmlns="http://www.w3.org/2000/svg" fill="none"
-                                        viewBox="0 0 24 24">
-                                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4">
-                                        </circle>
-                                        <path class="opacity-75" fill="currentColor"
-                                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z">
-                                        </path>
-                                    </svg>
-                                    <span wire:loading.remove wire:target="reimprimirFactura('{{ $row['id_venta'] }}')">Reimprimir
-                                        factura</span>
+                                    <span wire:loading.remove wire:target="reimprimirFactura('{{ $row['id_venta'] }}')">Reimprimir factura</span>
                                     <span wire:loading wire:target="reimprimirFactura('{{ $row['id_venta'] }}')">Generando...</span>
                                 </button>
 
@@ -910,19 +993,8 @@ new class extends Component {
                                         <path stroke-linecap="round" stroke-linejoin="round"
                                             d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                                     </svg>
-                                    <svg wire:loading wire:target="abrirFacturacionDirecta('{{ $row['id_venta'] }}')"
-                                        class="animate-spin h-10 w-10 text-white" xmlns="http://www.w3.org/2000/svg" fill="none"
-                                        viewBox="0 0 24 24">
-                                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4">
-                                        </circle>
-                                        <path class="opacity-75" fill="currentColor"
-                                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z">
-                                        </path>
-                                    </svg>
-                                    <span wire:loading.remove
-                                        wire:target="abrirFacturacionDirecta('{{ $row['id_venta'] }}')">Facturar_</span>
-                                    <span wire:loading
-                                        wire:target="abrirFacturacionDirecta('{{ $row['id_venta'] }}')">Abriendo...</span>
+                                    <span wire:loading.remove wire:target="abrirFacturacionDirecta('{{ $row['id_venta'] }}')">Facturar_</span>
+                                    <span wire:loading wire:target="abrirFacturacionDirecta('{{ $row['id_venta'] }}')">Abriendo...</span>
                                 </button>
 
                             @else
@@ -935,17 +1007,7 @@ new class extends Component {
                                         <path stroke-linecap="round" stroke-linejoin="round"
                                             d="M12 4v1m6 11h2m-6 0h-2v4m0-11v3m0 0h.01M12 12h4.01M16 20h4M4 12h4m12 0h.01M5 8h2a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1zm12 0h2a1 1 0 001-1V5a1 1 0 00-1-1h-2a1 1 0 00-1 1v2a1 1 0 001 1zM5 20h2a1 1 0 001-1v-2a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1z" />
                                     </svg>
-                                    <svg wire:loading wire:target="mostrarQrPago('{{ $row['id_venta'] }}')"
-                                        class="animate-spin h-10 w-10 text-white" xmlns="http://www.w3.org/2000/svg" fill="none"
-                                        viewBox="0 0 24 24">
-                                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4">
-                                        </circle>
-                                        <path class="opacity-75" fill="currentColor"
-                                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z">
-                                        </path>
-                                    </svg>
-                                    <span wire:loading.remove wire:target="mostrarQrPago('{{ $row['id_venta'] }}')">Pagar con
-                                        QR</span>
+                                    <span wire:loading.remove wire:target="mostrarQrPago('{{ $row['id_venta'] }}')">Pagar con QR</span>
                                     <span wire:loading wire:target="mostrarQrPago('{{ $row['id_venta'] }}')">Generando QR...</span>
                                 </button>
                             @endif
@@ -956,7 +1018,7 @@ new class extends Component {
         @endif
     </main>
 
-    {{-- 3. MODAL LUEGO DE SER PAGADO --}}
+    {{-- 3. MODAL QR --}}
     @if($modalQrAbierto)
         @if($esperandoPago && $qrId && !$pagoConfirmado && !$errorQr)
             <div wire:poll.5s="verificarPago" class="hidden" aria-hidden="true"></div>
@@ -1042,7 +1104,6 @@ new class extends Component {
                                 La transacción ha sido verificada correctamente.
                             </p>
 
-                            {{-- Resumen compacto en una sola tarjeta --}}
                             <div class="bg-slate-50 rounded-2xl p-5 mb-5 text-left space-y-2">
                                 <div class="flex justify-between text-base">
                                     <span class="font-bold text-slate-500">Identificador:</span>
@@ -1060,13 +1121,11 @@ new class extends Component {
                                 @if($datosFactura)
                                     <div class="flex justify-between text-base pt-2 border-t border-slate-200">
                                         <span class="font-bold text-slate-500">Nro. Factura:</span>
-                                        <span
-                                            class="font-black text-[#1a3673]">{{ $datosFactura['nro_factura'] ?? 'Emitida' }}</span>
+                                        <span class="font-black text-[#1a3673]">{{ $datosFactura['nro_factura'] ?? 'Emitida' }}</span>
                                     </div>
                                 @endif
                             </div>
 
-                            {{-- Datos fiscales: texto por defecto, inputs inline al pulsar "Cambiar" --}}
                             <div class="bg-white border-2 border-slate-200 rounded-2xl p-5 mb-5 text-left">
                                 <div class="flex items-center justify-between mb-3">
                                     <h4 class="text-base font-black text-[#1a3673] uppercase tracking-wider">
@@ -1092,8 +1151,7 @@ new class extends Component {
                                         </div>
 
                                         <div>
-                                            <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Razón
-                                                social</label>
+                                            <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Razón social</label>
                                             <input type="text" wire:model="clienteRazonSocial"
                                                 class="w-full h-11 border-2 border-slate-300 rounded-lg px-3 text-base font-bold text-slate-800 focus:border-[#1a3673] focus:ring-4 focus:ring-blue-100">
                                             @error('clienteRazonSocial')
@@ -1104,8 +1162,7 @@ new class extends Component {
                                         <div class="flex gap-3 items-end">
                                             <div>
                                                 <label class="block text-xs font-bold text-slate-500 uppercase mb-1">
-                                                    Complemento <span class="text-slate-400 font-normal normal-case">(3,
-                                                        opcional)</span>
+                                                    Complemento <span class="text-slate-400 font-normal normal-case">(3, opcional)</span>
                                                 </label>
                                                 <input type="text" wire:model="clienteNitComplemento" maxlength="3"
                                                     placeholder="1A2"
@@ -1135,13 +1192,11 @@ new class extends Component {
                             </div>
 
                             @if($errorFactura)
-                                <div
-                                    class="bg-amber-50 border-2 border-amber-300 text-amber-900 rounded-xl p-3 mb-4 text-base font-bold">
+                                <div class="bg-amber-50 border-2 border-amber-300 text-amber-900 rounded-xl p-3 mb-4 text-base font-bold">
                                     {{ $errorFactura }}
                                 </div>
                             @endif
 
-                            {{-- CTA único: Imprimir factura (factura + persiste en backend) --}}
                             <div class="flex flex-col sm:flex-row gap-3">
                                 <button type="button" wire:click="facturarEImprimir" wire:loading.attr="disabled"
                                     wire:target="facturarEImprimir"
@@ -1199,8 +1254,7 @@ new class extends Component {
                         @else
                             <div class="mt-8 flex items-center gap-3 bg-amber-50 border-2 border-amber-200 rounded-2xl px-6 py-4">
                                 <span class="text-lg font-bold text-amber-800">
-                                    ⏱️ Tiempo de espera agotado. El QR sigue válido. Presione "Reanudar Verificación" para seguir
-                                    esperando el pago.
+                                    ⏱️ Tiempo de espera agotado. El QR sigue válido. Presione "Reanudar Verificación" para seguir esperando el pago.
                                 </span>
                             </div>
 
@@ -1219,7 +1273,7 @@ new class extends Component {
         </div>
     @endif
 
-    {{-- 4. FACTURA TÉRMICA (modal de preview + impresión) --}}
+    {{-- 4. FACTURA TÉRMICA --}}
     @include('components.ventas.facturar-modal')
 
     @script
@@ -1228,8 +1282,6 @@ new class extends Component {
             const idVenta = event.idVenta ?? event[0]?.idVenta ?? null;
             console.log('Pago confirmado para venta:', idVenta);
         });
-
-
     </script>
     @endscript
 </div>
