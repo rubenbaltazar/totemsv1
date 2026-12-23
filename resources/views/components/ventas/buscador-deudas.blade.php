@@ -366,21 +366,21 @@ new class extends Component {
             // (editables por el cliente). En reimpresión caen al dato original
             // de la venta para no romper si el NIT original no cumple la regex.
             if ($esReimpresion) {
-                $nitParaFactura     = (string) ($this->ventaSeleccionada['venta_nit'] ?? '0');
-                $razonParaFactura   = (string) ($this->ventaSeleccionada['venta_nit_razon_social'] ?? 'SIN NOMBRE');
-                $complParaFactura   = $this->ventaSeleccionada['venta_nit_complemento'] ?? null;
+                $nitParaFactura = (string) ($this->ventaSeleccionada['venta_nit'] ?? '0');
+                $razonParaFactura = (string) ($this->ventaSeleccionada['venta_nit_razon_social'] ?? 'SIN NOMBRE');
+                $complParaFactura = $this->ventaSeleccionada['venta_nit_complemento'] ?? null;
             } else {
-                $nitParaFactura     = (string) $this->clienteNit;
-                $razonParaFactura   = (string) $this->clienteRazonSocial;
-                $complParaFactura   = $this->clienteNitComplemento;
+                $nitParaFactura = (string) $this->clienteNit;
+                $razonParaFactura = (string) $this->clienteRazonSocial;
+                $complParaFactura = $this->clienteNitComplemento;
             }
 
             $payloadFactura = [
-                'id_venta'              => (int) $this->ventaSeleccionada['id_venta'],
-                'cliente_nit'           => $nitParaFactura !== '' ? $nitParaFactura : '0',
-                'cliente_razon_social'        => $razonParaFactura !== '' ? $razonParaFactura : 'SIN NOMBRE',
-                'cliente_complemento'   => $complParaFactura, //  VERIFICAR: nombre del key con tu backend (null si vacío)
-                'id_usuario'            => self::ID_USUARIO_DEFAULT,
+                'id_venta' => (int) $this->ventaSeleccionada['id_venta'],
+                'cliente_nit' => $nitParaFactura !== '' ? $nitParaFactura : '0',
+                'cliente_razon_social' => $razonParaFactura !== '' ? $razonParaFactura : 'SIN NOMBRE',
+                'cliente_complemento' => $complParaFactura, //  VERIFICAR: nombre del key con tu backend (null si vacío)
+                'id_usuario' => self::ID_USUARIO_DEFAULT,
             ];
 
             $response = Http::withToken($this->getApiToken())
@@ -479,7 +479,7 @@ new class extends Component {
             $this->modalQrAbierto = true;
             return;
         }
-       $this->qrMontoPagado = $this->ventaSeleccionada['total_pago_recibido'];// monto del qr pagado en el momento.
+        $this->qrMontoPagado = $this->ventaSeleccionada['total_pago_recibido'];// monto del qr pagado en el momento.
 
 
         $this->cliente = $this->ventaSeleccionada['cliente_nombre_completo'] ?? null;
@@ -509,7 +509,7 @@ new class extends Component {
         $this->cargarDatosFiscalesDesdeVenta();
         $this->pagoConfirmado = true;
         $this->qrMontoPagado = (float) ($venta['venta_total_parcial'] ?? 0);
-      
+
 
         // Resetea datos de factura previos para evitar reimpresión cruzada
         $this->datosFactura = null;
@@ -534,8 +534,8 @@ new class extends Component {
     {
         $v = $this->ventaSeleccionada ?? [];
 
-        $this->clienteNit           = (string) ($v['venta_nit'] ?? '');
-        $this->clienteRazonSocial   = (string) ($v['venta_nit_razon_social'] ?? '');
+        $this->clienteNit = (string) ($v['venta_nit'] ?? '');
+        $this->clienteRazonSocial = (string) ($v['venta_nit_razon_social'] ?? '');
         $this->clienteNitComplemento = (string) ($v['venta_nit_complemento'] ?? '');
 
         $this->editandoDatosFiscales = false;
@@ -548,21 +548,21 @@ new class extends Component {
     private function rulesFiscales(): array
     {
         return [
-            'clienteNit'             => ['required', 'string', 'regex:/^\d{5,15}$/'],
-            'clienteRazonSocial'     => ['required', 'string', 'max:150'],
-            'clienteNitComplemento'  => ['nullable', 'string', 'size:3', 'regex:/^[A-Za-z0-9]{3}$/'],
+            'clienteNit' => ['required', 'string', 'regex:/^\d{5,15}$/'],
+            'clienteRazonSocial' => ['required', 'string', 'max:150'],
+            'clienteNitComplemento' => ['nullable', 'string', 'size:3', 'regex:/^[A-Za-z0-9]{3}$/'],
         ];
     }
 
     private function messagesFiscales(): array
     {
         return [
-            'clienteNit.required'              => 'El NIT es obligatorio para facturar.',
-            'clienteNit.regex'                 => 'El NIT debe contener solo dígitos (5 a 15).',
-            'clienteRazonSocial.required'      => 'La razón social es obligatoria.',
-            'clienteRazonSocial.max'           => 'La razón social no puede superar los 150 caracteres.',
-            'clienteNitComplemento.size'       => 'El complemento debe tener exactamente 3 caracteres.',
-            'clienteNitComplemento.regex'      => 'El complemento solo admite letras y números.',
+            'clienteNit.required' => 'El NIT es obligatorio para facturar.',
+            'clienteNit.regex' => 'El NIT debe contener solo dígitos (5 a 15).',
+            'clienteRazonSocial.required' => 'La razón social es obligatoria.',
+            'clienteRazonSocial.max' => 'La razón social no puede superar los 150 caracteres.',
+            'clienteNitComplemento.size' => 'El complemento debe tener exactamente 3 caracteres.',
+            'clienteNitComplemento.regex' => 'El complemento solo admite letras y números.',
         ];
     }
 
@@ -638,12 +638,7 @@ new class extends Component {
 
     {{-- CABECERA CORPORATIVA CBA --}}
     <header class="bg-white shadow-sm border-b-4 border-[#1a3673] py-4 px-8 flex items-center gap-6">
-        <img src="/ruta/a/tu/logo-cba.png" alt="Logo CBA Santa Cruz" class="h-16 w-auto object-contain">
-        <div class="h-10 w-px bg-slate-300"></div>
-        <div>
-            <h1 class="text-3xl font-black text-[#1a3673] tracking-tight uppercase">Caja Web</h1>
-            <p class="text-lg text-slate-500 font-medium">Tótem de Autoservicio</p>
-        </div>
+        <x-branding.logo :show-text="true" />
     </header>
 
     <main class="flex-1 max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 py-8">
@@ -739,7 +734,7 @@ new class extends Component {
             <div class="grid grid-cols-1 xl:grid-cols-2 gap-8">
                 @foreach($resultados as $row)
                     @php                        
-                                                                                                                                                                        $venta_total_parcial = (float) ($row['venta_total_parcial'] ?? 0);
+                                                                                                                                                                                        $venta_total_parcial = (float) ($row['venta_total_parcial'] ?? 0);
                         $et = $row['et'] ?? '';
                         $estado = match (true) {
                             $et === 'X' => 'anulado',
@@ -763,29 +758,29 @@ new class extends Component {
                             {{-- Cabecera --}}
                             <div
                                 class="px-8 py-5 border-b-2 flex justify-between items-center
-                                                                                                                                                                            @if($esAnulado) bg-slate-200 border-slate-300
-                                                                                                                                                                            @elseif($esFacturado) bg-emerald-100 border-emerald-300
-                                                                                                                                                                            @elseif($esPagado) bg-orange-100 border-orange-300
-                                                                                                                                                                            @else bg-slate-50 border-slate-200
-                                                                                                                                                                            @endif">
+                                                                                                                                                                                    @if($esAnulado) bg-slate-200 border-slate-300
+                                                                                                                                                                                    @elseif($esFacturado) bg-emerald-100 border-emerald-300
+                                                                                                                                                                                    @elseif($esPagado) bg-orange-100 border-orange-300
+                                                                                                                                                                                    @else bg-slate-50 border-slate-200
+                                                                                                                                                                                    @endif">
 
                                 <span
                                     class="inline-flex items-center px-5 py-2 rounded-xl text-xl font-black font-mono tracking-wider
-                                                                                                                                                                                @if($esAnulado) bg-slate-300 text-slate-600 line-through
-                                                                                                                                                                                @elseif($esFacturado) bg-emerald-200 text-emerald-800
-                                                                                                                                                                                @elseif($esPagado) bg-orange-200 text-orange-800
-                                                                                                                                                                                @else bg-blue-100 text-[#1a3673]
-                                                                                                                                                                                @endif">
+                                                                                                                                                                                        @if($esAnulado) bg-slate-300 text-slate-600 line-through
+                                                                                                                                                                                        @elseif($esFacturado) bg-emerald-200 text-emerald-800
+                                                                                                                                                                                        @elseif($esPagado) bg-orange-200 text-orange-800
+                                                                                                                                                                                        @else bg-blue-100 text-[#1a3673]
+                                                                                                                                                                                        @endif">
                                     VENTA ID:{{ $row['id_venta'] }} — {{ strtoupper($estado) }}
                                 </span>
 
                                 <div
                                     class="flex items-center gap-2 text-lg font-bold
-                                                                                                                                                                                @if($esAnulado) text-slate-500
-                                                                                                                                                                                @elseif($esFacturado) text-emerald-700
-                                                                                                                                                                                @elseif($esPagado) text-orange-700
-                                                                                                                                                                                @else text-slate-500
-                                                                                                                                                                                @endif">
+                                                                                                                                                                                        @if($esAnulado) text-slate-500
+                                                                                                                                                                                        @elseif($esFacturado) text-emerald-700
+                                                                                                                                                                                        @elseif($esPagado) text-orange-700
+                                                                                                                                                                                        @else text-slate-500
+                                                                                                                                                                                        @endif">
                                     <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24"
                                         stroke="currentColor">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"
@@ -856,11 +851,11 @@ new class extends Component {
                                         </span>
                                         <span
                                             class="text-4xl font-black
-                                                                                                                                                                                        @if($esAnulado) text-slate-400 line-through
-                                                                                                                                                                                        @elseif($esFacturado) text-emerald-600
-                                                                                                                                                                                        @elseif($esPagado) text-emerald-600
-                                                                                                                                                                                        @else text-[#cc2027]
-                                                                                                                                                                                        @endif">
+                                                                                                                                                                                                @if($esAnulado) text-slate-400 line-through
+                                                                                                                                                                                                @elseif($esFacturado) text-emerald-600
+                                                                                                                                                                                                @elseif($esPagado) text-emerald-600
+                                                                                                                                                                                                @else text-[#cc2027]
+                                                                                                                                                                                                @endif">
                                             Bs. {{ number_format($venta_total_parcial, 2, ',', '.') }}
                                         </span>
                                     </div>
@@ -1013,7 +1008,7 @@ new class extends Component {
                             <span class="text-sm text-slate-400 uppercase tracking-widest font-bold">
                                 {{ $pagoConfirmado ? 'Monto Pagado' : 'Monto A Pagar.' }}</span>
                             <div class="text-5xl font-black text-[#cc2027] mt-2">
-                               Bs. {{ number_format($qrMontoPagado??0, 2, ',', '.') }}
+                                Bs. {{ number_format($qrMontoPagado ?? 0, 2, ',', '.') }}
                             </div>
                         </div>
                     @endif
@@ -1055,7 +1050,8 @@ new class extends Component {
                                 </div>
                                 <div class="flex justify-between text-base">
                                     <span class="font-bold text-slate-500">Monto Pagado:</span>
-                                    <span class="font-black text-[#cc2027]">Bs. {{ number_format($qrMontoPagado ?? 0, 2, ',', '.') }}</span>
+                                    <span class="font-black text-[#cc2027]">Bs.
+                                        {{ number_format($qrMontoPagado ?? 0, 2, ',', '.') }}</span>
                                 </div>
                                 <div class="flex justify-between text-base">
                                     <span class="font-bold text-slate-500">Estado:</span>
@@ -1064,7 +1060,8 @@ new class extends Component {
                                 @if($datosFactura)
                                     <div class="flex justify-between text-base pt-2 border-t border-slate-200">
                                         <span class="font-bold text-slate-500">Nro. Factura:</span>
-                                        <span class="font-black text-[#1a3673]">{{ $datosFactura['nro_factura'] ?? 'Emitida' }}</span>
+                                        <span
+                                            class="font-black text-[#1a3673]">{{ $datosFactura['nro_factura'] ?? 'Emitida' }}</span>
                                     </div>
                                 @endif
                             </div>
@@ -1095,7 +1092,8 @@ new class extends Component {
                                         </div>
 
                                         <div>
-                                            <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Razón social</label>
+                                            <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Razón
+                                                social</label>
                                             <input type="text" wire:model="clienteRazonSocial"
                                                 class="w-full h-11 border-2 border-slate-300 rounded-lg px-3 text-base font-bold text-slate-800 focus:border-[#1a3673] focus:ring-4 focus:ring-blue-100">
                                             @error('clienteRazonSocial')
@@ -1106,7 +1104,8 @@ new class extends Component {
                                         <div class="flex gap-3 items-end">
                                             <div>
                                                 <label class="block text-xs font-bold text-slate-500 uppercase mb-1">
-                                                    Complemento <span class="text-slate-400 font-normal normal-case">(3, opcional)</span>
+                                                    Complemento <span class="text-slate-400 font-normal normal-case">(3,
+                                                        opcional)</span>
                                                 </label>
                                                 <input type="text" wire:model="clienteNitComplemento" maxlength="3"
                                                     placeholder="1A2"
@@ -1136,7 +1135,8 @@ new class extends Component {
                             </div>
 
                             @if($errorFactura)
-                                <div class="bg-amber-50 border-2 border-amber-300 text-amber-900 rounded-xl p-3 mb-4 text-base font-bold">
+                                <div
+                                    class="bg-amber-50 border-2 border-amber-300 text-amber-900 rounded-xl p-3 mb-4 text-base font-bold">
                                     {{ $errorFactura }}
                                 </div>
                             @endif
